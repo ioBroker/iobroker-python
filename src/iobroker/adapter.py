@@ -411,14 +411,14 @@ class Adapter:
         self._internal_patterns = self._state_patterns | self._object_patterns
 
         self._sub = await self._open_subscription(self._states, self._state_patterns)
-        self._pump = asyncio.create_task(self._run_pump("states"))
+        self._pump = self._supervised_task(self._run_pump("states"), "The states pump")
 
         # After the subscription, never before: a flag set in between would otherwise be missed,
         # and the adapter would stay silent in admin until something changed it again.
         await self._load_log_targets()
 
         self._osub = await self._open_subscription(self._objects, self._object_patterns)
-        self._opump = asyncio.create_task(self._run_pump("objects"))
+        self._opump = self._supervised_task(self._run_pump("objects"), "The objects pump")
 
         await self.set_state("info.connection", False, ack=True)
         # Never true for a Python adapter: compact mode loads an adapter into the controller's own
@@ -427,7 +427,7 @@ class Adapter:
         await self.set_foreign_state(f"{self.instance_id}.compactMode", False, ack=True)
         await self._set_alive(True)
         await self._set_connected(True)
-        self._alive = asyncio.create_task(self._heartbeat())
+        self._alive = self._supervised_task(self._heartbeat(), "The heartbeat")
 
         self.log.info(f"Adapter {self.namespace} started (PID {os.getpid()})")
         try:
@@ -1592,9 +1592,15 @@ class Adapter:
                     if val == -1:
                         self.log.info("sigKill received -- shutting down")
                         self._stopping.set()
-                    elif val != os.getpid():
+                    elif val not in (os.getpid(), os.getppid()):
+                        # The parent counts as us. On Windows a virtual environment built by `uv`
+                        # has a trampoline as its `python.exe`: it starts the real interpreter as
+                        # a child and waits. The controller spawns the trampoline, so the PID it
+                        # supervises -- and writes here -- is our parent's, never ours. Comparing
+                        # against our own PID alone shuts down a perfectly healthy adapter.
                         self.log.warn(
-                            f"sigKill carries PID {val}, ours is {os.getpid()} -- "
+                            f"sigKill carries PID {val}, ours is {os.getpid()} "
+                            f"and our parent is {os.getppid()} -- "
                             "another process supervises this instance now, shutting down"
                         )
                         self._stopping.set()
@@ -1645,6 +1651,44 @@ class Adapter:
             ack=True,
             expire=_STATUS_EXPIRE_SECONDS if connected else None,
         )
+
+    def _supervised_task(self, coro: Any, what: str) -> asyncio.Task:
+        """Start a background task whose failure is logged instead of vanishing.
+
+        A bare :func:`asyncio.create_task` loses whatever ended the task: nothing awaits it, and
+        the "Task exception was never retrieved" warning arrives only when the task is garbage
+        collected -- which never happens while the adapter holds a reference to it. The adapter
+        then runs on with one of its tasks silently gone. That is how a heartbeat dies without a
+        single line saying so, leaving an instance that logs and works while admin shows it yellow
+        because ``alive`` lapsed and nothing refreshed it.
+
+        :param coro: the coroutine to run
+        :param what: what the task does, named in the error message
+        :returns: the started task
+        """
+        task = asyncio.create_task(coro)
+        task.add_done_callback(lambda done: self._report_task_failure(done, what))
+
+        return task
+
+    def _report_task_failure(self, task: asyncio.Task, what: str) -> None:
+        """Log what a background task ended with, unless it ended cleanly or was cancelled.
+
+        A cancellation is how shutdown ends these tasks, so it is not a failure.
+
+        :param task: the finished task
+        :param what: what the task does, named in the error message
+        """
+        if task.cancelled():
+            return
+
+        error = task.exception()
+
+        if error is None:
+            return
+
+        details = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        self.log.error(f"{what} stopped unexpectedly: {error!r}\n{details}")
 
     async def _heartbeat(self) -> None:
         """Report the instance's status every 15 seconds -- just like a Node adapter does.
