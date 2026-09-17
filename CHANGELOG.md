@@ -2,7 +2,7 @@
 
 Notable changes to the ioBroker Python SDK. The version lives in `src/iobroker/__init__.py`.
 
-## 0.9.0 - 2026-09-17
+## 0.10.0 - 2026-09-17
 
 - Check user permissions. Every command that reads or writes takes an optional `user`, and with one
   named the SDK resolves that user's groups and checks the operation against the object's, state's
@@ -16,8 +16,6 @@ Notable changes to the ioBroker Python SDK. The version lives in `src/iobroker/_
   what it would deliver (`SubscriptionManager` carries a `// Todo check rights for options` where
   that check belongs), `send_to` tests the `other.sendto` right that `commandsPermissions` assigns
   to it, and a directory listing leaves out the files the user may not read instead of naming them.
-- Reach a database behind Redis Sentinel: the controller hands over the sentinel list instead of an
-  address, and the SDK asks the sentinels for the master, so a failover is survived.
 - Report a background task that ends unexpectedly. The heartbeat and both subscription pumps log
   the exception that ended them; before, nothing awaited those tasks and the adapter kept running
   with one of them silently gone -- an instance that logs and works while admin shows it yellow,
@@ -27,6 +25,13 @@ Notable changes to the ioBroker Python SDK. The version lives in `src/iobroker/_
   controller supervises is therefore the parent's, and comparing only against our own shut a
   perfectly healthy adapter down.
 - The API reference is regenerated for this version.
+
+## 0.9.0 - 2026-09-08
+
+- Reach a database behind Redis Sentinel: the controller hands over the sentinel list instead of an
+  address, and the SDK asks the sentinels for the master, so a failover is survived. Needs
+  js-controller 8.0, which is the version that passes the sentinels on.
+- The API reference regenerated for the new connection options.
 
 ## 0.8.0 - 2026-09-06
 
