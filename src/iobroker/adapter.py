@@ -43,6 +43,23 @@ from .connection import (
     connect_async,
     load_db_config,
 )
+from .permissions import (
+    ACCESS_DELETE,
+    ACCESS_LIST,
+    ACCESS_READ,
+    ACCESS_WRITE,
+    GROUP_PREFIX,
+    USER_PREFIX,
+    PermissionDenied,
+    UserContext,
+    admin_context,
+    calculate_permissions,
+    check_file,
+    check_file_rights,
+    check_object,
+    check_object_rights,
+    check_state,
+)
 from .protection import strip_protected
 from .files import (
     FILE_SEPARATOR,
@@ -202,6 +219,11 @@ class Adapter:
         # subscription below. ``None`` means "not configured" (older installs); then nothing is
         # stamped, matching JS.
         self._default_new_acl: dict[str, Any] | None = None
+        #: Resolved rights per user, for the commands that name one. Filled on first use and
+        #: dropped whenever a user or group object changes, so a membership taken away in admin
+        #: takes effect without a restart -- the JS client caches the same thing, but for the life
+        #: of the process.
+        self._user_contexts: dict[str, UserContext] = {}
 
         # Kept so subscriptions can be restored after a reconnect. redis-py restores its own
         # record, but the built-in server echoes patterns back in a different form than it was
@@ -587,7 +609,7 @@ class Adapter:
         return f"{self.namespace}.{id}"
 
     async def set_state(
-        self, id: str, val: Any, ack: bool = False, expire: int | None = None
+        self, id: str, val: Any, ack: bool = False, expire: int | None = None, user: str | None = None
     ) -> None:
         """Write one of our own states.
 
@@ -605,10 +627,10 @@ class Adapter:
             is only true while something keeps refreshing it, wrong for a measurement that should
             still be readable tomorrow.
         """
-        await self.set_foreign_state(self._abs(id), val, ack=ack, expire=expire)
+        await self.set_foreign_state(self._abs(id), val, ack=ack, expire=expire, user=user)
 
     async def set_foreign_state(
-        self, id: str, val: Any, ack: bool = False, expire: int | None = None
+        self, id: str, val: Any, ack: bool = False, expire: int | None = None, user: str | None = None
     ) -> None:
         """Write an arbitrary state.
 
@@ -626,6 +648,8 @@ class Adapter:
         :param ack: ``True`` for a confirmed reading, ``False`` for a command
         :param expire: seconds until the state expires; omit for one that stays
         """
+        await self._check_state(id, user, "setState")
+
         state = val if isinstance(val, State) else State(val=val, ack=ack)
         state.from_ = state.from_ or self.instance_id
         key = f"{STATES_PREFIX}{id}"
@@ -658,15 +682,192 @@ class Adapter:
         pipe.publish(key, payload)
         await pipe.execute()
 
-    async def get_state(self, id: str) -> State | None:
+    # -- Acting for a user ------------------------------------------------
+
+    async def _user_context(self, user: str | None) -> UserContext:
+        """Resolve who an operation runs for, and what they are allowed.
+
+        ``None`` -- the default everywhere -- means the adapter itself, which holds full rights and
+        is checked against nothing. That is not laxness: the process holds the database credentials
+        either way, so a check against itself would only be a check it could skip. The checks exist
+        for the other case, where an adapter carries out what a *user* asked, the way web, admin or
+        a REST adapter do.
+
+        :param user: the user id, e.g. ``system.user.tom``, or ``None`` for the adapter itself
+        :returns: the context the checks in :mod:`iobroker.permissions` take
+        """
+        if not user:
+            return admin_context()
+
+        cached = self._user_contexts.get(user)
+        if cached is not None:
+            return cached
+
+        known = await self.get_foreign_object(user)
+
+        if known is None:
+            # Not an exception: the JS stack logs the unknown user and carries on with no rights,
+            # so every check below refuses. Raising here instead would turn a typo in a request
+            # into something that looks like a database failure.
+            self.log.error(f"Unknown user {user}")
+            context = UserContext(user=user)
+        else:
+            context = calculate_permissions(user, await self.get_object_view("system", "group"))
+
+        self._user_contexts[user] = context
+
+        return context
+
+    def _invalidate_user_context(self, id: str) -> None:
+        """Forget the cached rights when the objects they were computed from change.
+
+        Everything, not just the one user: a group's membership list decides several users' rights
+        at once, and recomputing on next use costs one read.
+
+        :param id: the object that changed
+        """
+        if id.startswith(USER_PREFIX) or id.startswith(GROUP_PREFIX):
+            self._user_contexts.clear()
+
+    async def _check_state(self, id: str, user: str | None, command: str) -> None:
+        """Refuse a state operation this user is not allowed -- the SDK's ``_checkStates``.
+
+        The rights of a state live on its *object*, not on the value, so this reads the object
+        first. Only when a user is named: without one there is nothing to check, and the read does
+        not happen either, which keeps the adapter's own path exactly as fast as it was.
+
+        :param id: absolute id of the state
+        :param user: the user the operation runs for, or ``None`` for the adapter itself
+        :param command: ``getState``, ``setState`` or ``delState``
+        :raises PermissionDenied: when the user may not do this
+        """
+        if not user:
+            return
+
+        context = await self._user_context(user)
+
+        if context.is_admin:
+            return
+
+        if not check_state(await self.get_foreign_object(id), context, command):
+            raise PermissionDenied(user, id, command)
+
+    async def _check_object(
+        self, id: str, user: str | None, flag: Any, obj: dict[str, Any] | None = None
+    ) -> None:
+        """Refuse an object operation this user is not allowed -- the SDK's ``checkObjectRights``.
+
+        Both halves are checked: what the user may do at all, and what the object's own ACL allows.
+        Nothing happens without a user, and the extra read below only happens then.
+
+        :param id: absolute id of the object
+        :param user: the user the operation runs for, or ``None`` for the adapter itself
+        :param flag: :data:`~iobroker.permissions.ACCESS_READ`, ``ACCESS_WRITE``, ``ACCESS_DELETE``,
+            ``ACCESS_LIST`` or ``ACCESS_CREATE``
+        :param obj: the object, when the caller has it already; read here otherwise
+        :raises PermissionDenied: when the user may not do this
+        """
+        if not user:
+            return
+
+        context = await self._user_context(user)
+
+        if context.is_admin:
+            return
+
+        if obj is None:
+            raw = await self._objects.get(f"{OBJECTS_PREFIX}{id}")
+            obj = json.loads(raw) if raw else None
+
+        check_object_rights(id, obj, context, flag)
+
+    async def _check_file(
+        self, id: str, name: str | None, user: str | None, flag: Any, also: str | None = None
+    ) -> None:
+        """Refuse a file operation this user is not allowed -- the SDK's ``checkFileRights``.
+
+        The file's own ACL sits in its metadata, so that is read first. ``also`` is the second right
+        the JS client tests separately for two operations: listing a directory needs ``file.list``
+        on top of read, and deleting needs ``file.delete`` on top of the delete flag.
+
+        :param id: the id owning the file
+        :param name: the file's path within that id, or ``None`` for the whole namespace
+        :param user: the user the operation runs for, or ``None`` for the adapter itself
+        :param flag: :data:`~iobroker.permissions.ACCESS_READ`, ``ACCESS_WRITE`` or ``ACCESS_DELETE``
+        :param also: an additional right the user's groups must grant
+        :raises PermissionDenied: when the user may not do this
+        """
+        if not user:
+            return
+
+        context = await self._user_context(user)
+
+        if context.is_admin:
+            return
+
+        meta = await self.read_file_meta(id, name) if name else None
+
+        check_file_rights(id, name, meta.acl if meta else None, context, flag, self._default_new_acl)
+
+        if also and not context.may("file", also):
+            raise PermissionDenied(user, f"{id}/{name}" if name else id, also)
+
+    async def _check_subscribe(self, pattern: str, user: str | None, kind: str) -> None:
+        """Refuse a subscription this user is not entitled to.
+
+        Stricter than the JS stack, deliberately. ``SubscriptionManager.subscribeForeignStates``
+        carries the comment ``// Todo check rights for options`` and subscribes whatever it is
+        given, so a user who may not read a state can still be told every time it changes -- which
+        is most of what reading it would have told them. Since no adapter uses this SDK yet, there
+        is nothing to keep compatible with, and the safer behaviour is the one worth having.
+
+        What can be checked depends on the pattern. A single id is checked against that object's
+        own ACL. A wildcard cannot be: it matches ids that do not exist yet, so what is checked is
+        the user's own right to read and list that kind at all.
+
+        :param pattern: the pattern being subscribed, as absolute ids
+        :param user: the user the subscription runs for, or ``None`` for the adapter itself
+        :param kind: ``state``, ``object`` or ``file``
+        :raises PermissionDenied: when the user may not receive this
+        """
+        if not user:
+            return
+
+        context = await self._user_context(user)
+
+        if context.is_admin:
+            return
+
+        if "*" in pattern or "?" in pattern:
+            for operation in ("read", "list"):
+                if not context.may(kind, operation):
+                    raise PermissionDenied(user, pattern, operation)
+            return
+
+        if kind == "state":
+            if not check_state(await self.get_foreign_object(pattern), context, "getState"):
+                raise PermissionDenied(user, pattern, "getState")
+            return
+
+        if kind == "object":
+            await self._check_object(pattern, user, ACCESS_READ)
+            return
+
+        if not context.may("file", "read"):
+            raise PermissionDenied(user, pattern, "read")
+
+    async def get_state(self, id: str, user: str | None = None) -> State | None:
         """Read one of our own states.
 
         :param id: id relative to :attr:`namespace`
+        :param user: read on behalf of this user, e.g. ``system.user.tom``, and refuse what they
+            may not read. Omit it to read as the adapter, which is unrestricted.
         :returns: the state, or ``None`` when it has no value
+        :raises PermissionDenied: when ``user`` may not read this state
         """
-        return await self.get_foreign_state(self._abs(id))
+        return await self.get_foreign_state(self._abs(id), user=user)
 
-    async def get_foreign_state(self, id: str) -> State | None:
+    async def get_foreign_state(self, id: str, user: str | None = None) -> State | None:
         """Read an arbitrary state.
 
         This reads the value, not the object. Whether an id exists as an object and whether it
@@ -674,22 +875,29 @@ class Adapter:
         "no value", never "no such state".
 
         :param id: absolute id, e.g. ``hue.0.lamp.level``
+        :param user: read on behalf of this user and refuse what they may not read. Omit it to read
+            as the adapter, which is unrestricted.
         :returns: the state, or ``None`` when there is no value
+        :raises PermissionDenied: when ``user`` may not read this state
         """
+        await self._check_state(id, user, "getState")
+
         raw = await self._states.get(f"{STATES_PREFIX}{id}")
         if not raw:
             return None
         return State.from_wire(json.loads(raw))
 
-    async def subscribe_states(self, pattern: str = "*") -> None:
+    async def subscribe_states(self, pattern: str = "*", *, user: str | None = None) -> None:
         """Subscribe to our own states, delivered to :meth:`on_state_change`.
 
         :param pattern: glob relative to :attr:`namespace`. ``"*"`` is everything the adapter owns,
             ``"lamp.*"`` one branch of it.
+        :param user: subscribe on behalf of this user and refuse what they may not read
+        :raises PermissionDenied: when ``user`` may not receive these changes
         """
-        await self.subscribe_foreign_states(f"{self.namespace}.{pattern}")
+        await self.subscribe_foreign_states(f"{self.namespace}.{pattern}", user=user)
 
-    async def subscribe_foreign_states(self, pattern: str) -> None:
+    async def subscribe_foreign_states(self, pattern: str, *, user: str | None = None) -> None:
         """Subscribe to arbitrary states, delivered to :meth:`on_state_change`.
 
         The pattern is a glob over absolute ids -- ``hue.0.*``, ``*.alive``, or a single id with no
@@ -705,19 +913,27 @@ class Adapter:
         database going away and coming back without the adapter noticing.
 
         :param pattern: glob over absolute state ids
+        :param user: subscribe on behalf of this user and refuse what they may not read. A single
+            id is checked against its own ACL; a wildcard against the user's own right to read and
+            list states, since the ids it will match are not known yet.
+        :raises PermissionDenied: when ``user`` may not receive these changes
         """
+        await self._check_subscribe(pattern, user, "state")
+
         full = f"{STATES_PREFIX}{pattern}"
         self._state_patterns.add(full)
         await self._sub.psubscribe(full)
 
-    async def subscribe_objects(self, pattern: str = "*") -> None:
+    async def subscribe_objects(self, pattern: str = "*", *, user: str | None = None) -> None:
         """Subscribe to changes of our own objects, delivered to :meth:`on_object_change`.
 
         :param pattern: glob relative to :attr:`namespace`
+        :param user: subscribe on behalf of this user and refuse what they may not read
+        :raises PermissionDenied: when ``user`` may not receive these changes
         """
-        await self.subscribe_foreign_objects(f"{self.namespace}.{pattern}")
+        await self.subscribe_foreign_objects(f"{self.namespace}.{pattern}", user=user)
 
-    async def subscribe_foreign_objects(self, pattern: str) -> None:
+    async def subscribe_foreign_objects(self, pattern: str, *, user: str | None = None) -> None:
         """Subscribe to changes of arbitrary objects.
 
         Needed to notice configuration changes made in the admin UI while the adapter runs, and to
@@ -727,7 +943,11 @@ class Adapter:
         object says nothing about its value changing.
 
         :param pattern: glob over absolute object ids
+        :param user: subscribe on behalf of this user and refuse what they may not read
+        :raises PermissionDenied: when ``user`` may not receive these changes
         """
+        await self._check_subscribe(pattern, user, "object")
+
         full = f"{OBJECTS_PREFIX}{pattern}"
         self._object_patterns.add(full)
         await self._osub.psubscribe(full)
@@ -778,14 +998,18 @@ class Adapter:
         """
         await self._unsubscribe(f"{OBJECTS_PREFIX}{pattern}", self._object_patterns, self._osub)
 
-    async def subscribe_files(self, pattern: str = "*") -> None:
+    async def subscribe_files(self, pattern: str = "*", *, user: str | None = None) -> None:
         """Watch files below our own namespace, delivered to :meth:`on_file_change`.
 
         :param pattern: glob over the paths inside the adapter's own id
+        :param user: subscribe on behalf of this user and refuse what they may not read
+        :raises PermissionDenied: when ``user`` may not receive these changes
         """
-        await self.subscribe_foreign_files(self.namespace, pattern)
+        await self.subscribe_foreign_files(self.namespace, pattern, user=user)
 
-    async def subscribe_foreign_files(self, id: str, pattern: str = "*") -> None:
+    async def subscribe_foreign_files(
+        self, id: str, pattern: str = "*", *, user: str | None = None
+    ) -> None:
         """Watch files of ``id``, delivered to :meth:`on_file_change`.
 
         ``id`` is the object that owns the files -- ``vis-2.0``, ``admin.admin`` -- and ``pattern``
@@ -803,7 +1027,11 @@ class Adapter:
 
         :param id: the object that owns the files
         :param pattern: glob over the paths inside that id, e.g. ``"main/*"``
+        :param user: subscribe on behalf of this user, whose groups must grant reading files
+        :raises PermissionDenied: when ``user`` may not receive these changes
         """
+        await self._check_subscribe(f"{id}/{pattern}", user, "file")
+
         full = f"{FILES_PREFIX}{id}{FILE_SEPARATOR}{pattern}{FILE_SEPARATOR}data"
         self._object_patterns.add(full)
         await self._osub.psubscribe(full)
@@ -887,15 +1115,17 @@ class Adapter:
 
     # -- Objects ----------------------------------------------------------
 
-    async def get_object(self, id: str) -> dict[str, Any] | None:
+    async def get_object(self, id: str, user: str | None = None) -> dict[str, Any] | None:
         """Read one of our own objects.
 
         :param id: id relative to :attr:`namespace`
+        :param user: read on behalf of this user and refuse what they may not read
         :returns: the object, or ``None`` when it does not exist
+        :raises PermissionDenied: when ``user`` may not read this object
         """
-        return await self.get_foreign_object(self._abs(id))
+        return await self.get_foreign_object(self._abs(id), user=user)
 
-    async def get_foreign_object(self, id: str) -> dict[str, Any] | None:
+    async def get_foreign_object(self, id: str, user: str | None = None) -> dict[str, Any] | None:
         """Read an arbitrary object.
 
         Entries another adapter listed in ``common.protectedNative`` are removed on the way out.
@@ -911,9 +1141,13 @@ class Adapter:
         if not raw:
             return None
 
-        return strip_protected(self.name, id, json.loads(raw))
+        obj = json.loads(raw)
+        # After the read, not before: the object's own ACL is what decides, and it is in the object.
+        await self._check_object(id, user, ACCESS_READ, obj)
 
-    async def set_object(self, id: str, obj: dict[str, Any]) -> None:
+        return strip_protected(self.name, id, obj)
+
+    async def set_object(self, id: str, obj: dict[str, Any], user: str | None = None) -> None:
         """Create or overwrite one of our own objects.
 
         Overwrites without asking, including whatever a user edited in admin. For anything that
@@ -922,10 +1156,12 @@ class Adapter:
 
         :param id: id relative to :attr:`namespace`
         :param obj: the object; ``_id``, ``from`` and ``ts`` are filled in here
+        :param user: write on behalf of this user and refuse what they may not write
+        :raises PermissionDenied: when ``user`` may not write this object
         """
-        await self.set_foreign_object(self._abs(id), obj)
+        await self.set_foreign_object(self._abs(id), obj, user=user)
 
-    async def set_foreign_object(self, id: str, obj: dict[str, Any]) -> None:
+    async def set_foreign_object(self, id: str, obj: dict[str, Any], user: str | None = None) -> None:
         """Create or overwrite an object.
 
         Maintains the index sets when the installation uses them -- otherwise
@@ -940,6 +1176,10 @@ class Adapter:
             to an empty dict, so the caller supplies ``type``, ``common`` and whatever else the
             object needs.
         """
+        # Against the object as it is now, not against the one being written: whether a user may
+        # overwrite something is decided by what is there, which is also how the JS client reads it.
+        await self._check_object(id, user, ACCESS_WRITE)
+
         obj = dict(obj)
         obj["_id"] = id
         obj.setdefault("native", {})
@@ -973,7 +1213,9 @@ class Adapter:
                         f"{SETS_PREFIX}object.type.{obj['type']}", key
                     )
 
-    async def set_object_not_exists(self, id: str, obj: dict[str, Any]) -> bool:
+    async def set_object_not_exists(
+        self, id: str, obj: dict[str, Any], user: str | None = None
+    ) -> bool:
         """Create the object only if it does not exist yet.
 
         Returns whether it was written -- this is what keeps user edits to
@@ -986,12 +1228,12 @@ class Adapter:
         :param obj: the object to create
         :returns: ``True`` when it was created, ``False`` when it was already there
         """
-        if await self.get_object(id) is not None:
+        if await self.get_object(id, user=user) is not None:
             return False
-        await self.set_object(id, obj)
+        await self.set_object(id, obj, user=user)
         return True
 
-    async def extend_object(self, id: str, patch: dict[str, Any]) -> None:
+    async def extend_object(self, id: str, patch: dict[str, Any], user: str | None = None) -> None:
         """Merge a patch into an existing object.
 
         Shallow per section: ``common`` and ``native`` are merged key by key, everything else is
@@ -1004,7 +1246,7 @@ class Adapter:
         :param id: id relative to :attr:`namespace`
         :param patch: the fields to change
         """
-        current = await self.get_foreign_object(self._abs(id)) or {}
+        current = await self.get_foreign_object(self._abs(id), user=user) or {}
         merged = {**current}
 
         for key, value in patch.items():
@@ -1013,19 +1255,21 @@ class Adapter:
             else:
                 merged[key] = value
 
-        await self.set_foreign_object(self._abs(id), merged)
+        await self.set_foreign_object(self._abs(id), merged, user=user)
 
-    async def delete_object(self, id: str) -> None:
+    async def delete_object(self, id: str, user: str | None = None) -> None:
         """Remove one of our own objects.
 
         Removes the object, not its value: a state's object and its state live in two different
         databases, and :meth:`delete_state` takes care of the other one.
 
         :param id: id relative to :attr:`namespace`
+        :param user: delete on behalf of this user and refuse what they may not delete
+        :raises PermissionDenied: when ``user`` may not delete this object
         """
-        await self.delete_foreign_object(self._abs(id))
+        await self.delete_foreign_object(self._abs(id), user=user)
 
-    async def delete_foreign_object(self, id: str) -> None:
+    async def delete_foreign_object(self, id: str, user: str | None = None) -> None:
         """Remove an arbitrary object, keeping the type index in step.
 
         Exactly this one object. Children are not followed -- deleting ``hue.0.lamp`` leaves
@@ -1037,6 +1281,8 @@ class Adapter:
         key = f"{OBJECTS_PREFIX}{id}"
         obj = await self.get_foreign_object(id)
 
+        await self._check_object(id, user, ACCESS_DELETE, obj)
+
         await self._objects.delete(key)
         await self._objects.publish(key, "null")
 
@@ -1045,27 +1291,38 @@ class Adapter:
             with contextlib.suppress(Exception):
                 await self._objects.srem(f"{SETS_PREFIX}object.type.{obj['type']}", key)
 
-    async def delete_state(self, id: str) -> None:
+    async def delete_state(self, id: str, user: str | None = None) -> None:
         """Remove one of our own states, meaning its value.
 
         Subscribers see this as a change to ``None``.
 
         :param id: id relative to :attr:`namespace`
+        :param user: delete on behalf of this user and refuse what they may not delete
+        :raises PermissionDenied: when ``user`` may not delete this state
         """
-        await self.delete_foreign_state(self._abs(id))
+        await self.delete_foreign_state(self._abs(id), user=user)
 
-    async def delete_foreign_state(self, id: str) -> None:
+    async def delete_foreign_state(self, id: str, user: str | None = None) -> None:
         """Remove an arbitrary state.
 
         :param id: absolute id
+        :param user: delete on behalf of this user and refuse what they may not delete
+        :raises PermissionDenied: when ``user`` may not delete this state
         """
+        await self._check_state(id, user, "delState")
+
         self.output_count += 1
         key = f"{STATES_PREFIX}{id}"
         await self._states.delete(key)
         await self._states.publish(key, "null")
 
     async def get_object_view(
-        self, design: str, view: str, startkey: str = "", endkey: str = "香"
+        self,
+        design: str,
+        view: str,
+        startkey: str = "",
+        endkey: str = "香",
+        user: str | None = None,
     ) -> list[dict[str, Any]]:
         """List objects of one type within an id range.
 
@@ -1088,6 +1345,8 @@ class Adapter:
         if design != "system":
             raise ValueError(f'Only the "system" design is supported, got "{design}"')
 
+        context = await self._listing_context(user, "object")
+
         keys = await self._view_keys(view)
         ids = sorted(k[len(OBJECTS_PREFIX) :] for k in keys)
         wanted = [f"{OBJECTS_PREFIX}{i}" for i in ids if startkey <= i <= endkey]
@@ -1100,8 +1359,11 @@ class Adapter:
 
         return [
             stripped
+            # Two filters, in this order: what the user may not see leaves the list entirely, and
+            # what stays still loses another adapter's protected settings.
             for obj in objects
-            if (stripped := strip_protected(self.name, obj.get("_id", ""), obj)) is not None
+            if (context is None or check_object(obj, context, ACCESS_READ))
+            and (stripped := strip_protected(self.name, obj.get("_id", ""), obj)) is not None
         ]
 
     async def _view_keys(self, view: str) -> list[str]:
@@ -1142,7 +1404,32 @@ class Adapter:
             if value and json.loads(value).get("type") == view
         ]
 
-    async def get_adapter_objects(self) -> dict[str, dict[str, Any]]:
+    async def _listing_context(self, user: str | None, kind: str) -> UserContext | None:
+        """The context a listing filters with, or ``None`` when there is nothing to filter.
+
+        A listing is two questions, and the JS client asks both: may this user list at all, and
+        which of the results may they see. This answers the first and hands back what answers the
+        second.
+
+        :param user: the user the listing runs for, or ``None`` for the adapter itself
+        :param kind: ``object`` or ``file``
+        :returns: the context to filter each entry with, or ``None`` for no filtering
+        :raises PermissionDenied: when the user may not list at all
+        """
+        if not user:
+            return None
+
+        context = await self._user_context(user)
+
+        if context.is_admin:
+            return None
+
+        if not context.may(kind, "list"):
+            raise PermissionDenied(user, "*", ACCESS_LIST)
+
+        return context
+
+    async def get_adapter_objects(self, user: str | None = None) -> dict[str, dict[str, Any]]:
         """Read every object in our own namespace, keyed by id.
 
         What an adapter uses on startup to find out what it created last time: which devices it
@@ -1151,6 +1438,7 @@ class Adapter:
         :returns: every object below ``<namespace>.``, by absolute id. The instance object itself
             (``system.adapter.<namespace>``) is not among them -- it lives elsewhere in the tree.
         """
+        context = await self._listing_context(user, "object")
         pattern = f"{OBJECTS_PREFIX}{self.namespace}.*"
         keys = await self._objects.keys(pattern)
 
@@ -1162,10 +1450,10 @@ class Adapter:
         return {
             key[len(OBJECTS_PREFIX) :]: json.loads(value)
             for key, value in zip(keys, raw)
-            if value
+            if value and (context is None or check_object(json.loads(value), context, ACCESS_READ))
         }
 
-    async def get_object_list(self) -> dict[str, dict[str, Any]]:
+    async def get_object_list(self, user: str | None = None) -> dict[str, dict[str, Any]]:
         """Read every object in the system, keyed by id -- the counterpart of ``getObjectList``.
 
         A script engine needs this: resolving an object's name, its channel or the enums it belongs
@@ -1176,6 +1464,7 @@ class Adapter:
         Protected native entries are stripped, exactly as in :meth:`get_foreign_object` -- a bulk
         read must not be the loophole around ``protectedNative``.
         """
+        context = await self._listing_context(user, "object")
         keys = await self._objects.keys(f"{OBJECTS_PREFIX}*")
         if not keys:
             return {}
@@ -1189,7 +1478,10 @@ class Adapter:
                 if not value:
                     continue
                 id = key[len(OBJECTS_PREFIX) :]
-                objects[id] = strip_protected(self.name, id, json.loads(value))
+                obj = json.loads(value)
+                if context is not None and not check_object(obj, context, ACCESS_READ):
+                    continue
+                objects[id] = strip_protected(self.name, id, obj)
 
         return objects
 
@@ -1207,7 +1499,12 @@ class Adapter:
         return self._files
 
     async def write_file(
-        self, id: str, name: str, data: bytes | str, mime_type: str | None = None
+        self,
+        id: str,
+        name: str,
+        data: bytes | str,
+        mime_type: str | None = None,
+        user: str | None = None,
     ) -> None:
         """Store a file in the object database.
 
@@ -1226,6 +1523,8 @@ class Adapter:
         :param mime_type: override the type derived from the extension. Worth passing for an
             extension the table does not know, since admin serves files with this header.
         """
+        await self._check_file(id, name, user, ACCESS_WRITE)
+
         is_text = isinstance(data, str)
         payload = data.encode() if is_text else data
         guessed, binary = guess_mime_type(name, is_text)
@@ -1250,7 +1549,7 @@ class Adapter:
         await client.publish(data_key, str(len(payload)))
         await self._objects.set(meta_key, json.dumps(meta.to_wire()))
 
-    async def read_file(self, id: str, name: str) -> bytes | None:
+    async def read_file(self, id: str, name: str, user: str | None = None) -> bytes | None:
         """Read a file's content.
 
         Always bytes, never text: the caller knows whether it stored an image or a JSON document,
@@ -1261,9 +1560,11 @@ class Adapter:
         :param name: path within that id
         :returns: the content, or ``None`` when there is no such file
         """
+        await self._check_file(id, name, user, ACCESS_READ)
+
         return await self._file_client().get(file_key(FILES_PREFIX, id, name, "data"))
 
-    async def read_file_meta(self, id: str, name: str) -> FileMeta | None:
+    async def read_file_meta(self, id: str, name: str, user: str | None = None) -> FileMeta | None:
         """Read what is recorded about a file, without its content.
 
         Size, media type, timestamps and acl. Cheap where :meth:`read_file` is not, which makes it
@@ -1274,10 +1575,19 @@ class Adapter:
         :returns: the metadata, or ``None`` when there is no such file
         """
         raw = await self._objects.get(file_key(FILES_PREFIX, id, name, "meta"))
+        meta = FileMeta.from_wire(json.loads(raw)) if raw else None
 
-        return FileMeta.from_wire(json.loads(raw)) if raw else None
+        if user:
+            # Not through _check_file: that reads the metadata itself, and this is the read.
+            context = await self._user_context(user)
+            if not context.is_admin:
+                check_file_rights(
+                    id, name, meta.acl if meta else None, context, ACCESS_READ, self._default_new_acl
+                )
 
-    async def unlink(self, id: str, name: str) -> None:
+        return meta
+
+    async def unlink(self, id: str, name: str, user: str | None = None) -> None:
         """Delete a file, both its content and its metadata.
 
         One file, not a directory: there is no recursion here, and a path that names no file is
@@ -1286,6 +1596,10 @@ class Adapter:
         :param id: owning id
         :param name: path within that id
         """
+        # A file has no delete bit, so for anyone but an administrator this refuses -- which is what
+        # the JS client does today, and what admin therefore already behaves like.
+        await self._check_file(id, name, user, ACCESS_DELETE, also="delete")
+
         data_key = file_key(FILES_PREFIX, id, name, "data")
 
         await self._file_client().delete(data_key)
@@ -1296,7 +1610,7 @@ class Adapter:
         await self._file_client().publish(data_key, "null")
         await self._objects.delete(file_key(FILES_PREFIX, id, name, "meta"))
 
-    async def read_dir(self, id: str, path: str = "") -> list[dict[str, Any]]:
+    async def read_dir(self, id: str, path: str = "", user: str | None = None) -> list[dict[str, Any]]:
         """List one level of the file store.
 
         The built-in server does not glob file keys the way it globs object keys: it treats the
@@ -1314,6 +1628,9 @@ class Adapter:
         :param path: directory within that id; empty for the top level
         :returns: one entry per name, each with ``file`` and ``is_dir``
         """
+        # Read, plus the user's own right to list: the same two the JS client tests here.
+        await self._check_file(id, path or None, user, ACCESS_READ, also="list")
+
         prefix = normalize_name(path)
 
         if prefix and not prefix.endswith("/"):
@@ -1343,12 +1660,33 @@ class Adapter:
             elif relative:
                 entries[relative] = False
 
-        return [{"file": name, "is_dir": is_dir} for name, is_dir in sorted(entries.items())]
+        context = None
+        if user:
+            resolved = await self._user_context(user)
+            context = None if resolved.is_admin else resolved
+
+        listed: list[dict[str, Any]] = []
+
+        for name, is_dir in sorted(entries.items()):
+            # Per entry, which the JS client does not do: it checks the directory and hands over
+            # everything in it. A listing that names files the user may not read gives away what is
+            # there, so each file is checked against its own ACL here. Directories have no metadata
+            # of their own and stay, as they do in JavaScript.
+            if context is not None and not is_dir:
+                meta = await self.read_file_meta(id, f"{prefix}{name}")
+                if not check_file(
+                    meta.acl if meta else None, context, ACCESS_READ, self._default_new_acl
+                ):
+                    continue
+
+            listed.append({"file": name, "is_dir": is_dir})
+
+        return listed
 
     # -- Messages ---------------------------------------------------------
 
     async def send_to(
-        self, target: str, command: str, message: Any = None
+        self, target: str, command: str, message: Any = None, *, user: str | None = None
     ) -> None:
         """Send a message to another instance.
 
@@ -1360,7 +1698,17 @@ class Adapter:
             that this is *not* prefixed with ``system.adapter.``; that is added here.
         :param command: what the receiver switches on in its ``on_message``
         :param message: the payload, anything JSON can carry
+        :param user: send on behalf of this user, whose groups must grant ``other.sendto``. That is
+            the right ioBroker's own ``commandsPermissions`` table assigns to ``sendTo``; unlike
+            here, ``adapter-core`` leaves testing it to whoever built the request, so this is
+            stricter than JavaScript on purpose.
+        :raises PermissionDenied: when ``user`` may not send messages
         """
+        if user:
+            context = await self._user_context(user)
+            if not context.is_admin and not context.may("other", "sendto"):
+                raise PermissionDenied(user, f"system.adapter.{target}", "sendto")
+
         self.output_count += 1
         payload = {
             "command": command,
@@ -1541,6 +1889,8 @@ class Adapter:
                 acl = ((obj or {}).get("common") or {}).get("defaultNewAcl")
                 if acl:
                     self._default_new_acl = acl
+            # A membership or a group's rights changed: what was resolved for a user is stale.
+            self._invalidate_user_context(obj_id)
             await self.on_object_change(obj_id, obj)
             return
 

@@ -15,6 +15,7 @@ from .connection import (
 from .crypto import decrypt
 from .exit_codes import ExitCode
 from .files import FileMeta
+from .permissions import PermissionDenied, UserContext
 from .types import Message, State, now_ms
 
 #: Single source of the version number -- pyproject.toml reads it from here.
@@ -33,5 +34,7 @@ __all__ = [
     "decrypt",
     "ExitCode",
     "FileMeta",
+    "PermissionDenied",
+    "UserContext",
     "__version__",
 ]

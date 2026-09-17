@@ -293,7 +293,7 @@ entry that *is* listed would decrypt an already decrypted value and return rubbi
 ##### set_state
 
 ```python
-async set_state(id: str, val: Any, ack: bool = False, expire: int | None = None) -> None
+async set_state(id: str, val: Any, ack: bool = False, expire: int | None = None, user: str | None = None) -> None
 ```
 
 Write one of our own states.
@@ -314,7 +314,7 @@ await self.set_state("temperature", 21.5, ack=True)
 ##### set_foreign_state
 
 ```python
-async set_foreign_state(id: str, val: Any, ack: bool = False, expire: int | None = None) -> None
+async set_foreign_state(id: str, val: Any, ack: bool = False, expire: int | None = None, user: str | None = None) -> None
 ```
 
 Write an arbitrary state.
@@ -335,10 +335,12 @@ so the extra round-trip is part of the contract rather than an addition.
 - `ack` — `True` for a confirmed reading, `False` for a command
 - `expire` — seconds until the state expires; omit for one that stays
 
+#### Acting for a user
+
 ##### get_state
 
 ```python
-async get_state(id: str) -> State | None
+async get_state(id: str, user: str | None = None) -> State | None
 ```
 
 Read one of our own states.
@@ -346,13 +348,16 @@ Read one of our own states.
 **Parameters**
 
 - `id` — id relative to `namespace`
+- `user` — read on behalf of this user, e.g. `system.user.tom`, and refuse what they may not read. Omit it to read as the adapter, which is unrestricted.
 
 **Returns** — the state, or `None` when it has no value
+
+**Raises** `PermissionDenied` — when `user` may not read this state
 
 ##### get_foreign_state
 
 ```python
-async get_foreign_state(id: str) -> State | None
+async get_foreign_state(id: str, user: str | None = None) -> State | None
 ```
 
 Read an arbitrary state.
@@ -364,13 +369,16 @@ carries a value are two separate questions, and this answers the second one: `No
 **Parameters**
 
 - `id` — absolute id, e.g. `hue.0.lamp.level`
+- `user` — read on behalf of this user and refuse what they may not read. Omit it to read as the adapter, which is unrestricted.
 
 **Returns** — the state, or `None` when there is no value
+
+**Raises** `PermissionDenied` — when `user` may not read this state
 
 ##### subscribe_states
 
 ```python
-async subscribe_states(pattern: str = '*') -> None
+async subscribe_states(pattern: str = '*', user: str | None = None) -> None
 ```
 
 Subscribe to our own states, delivered to `on_state_change()`.
@@ -378,11 +386,14 @@ Subscribe to our own states, delivered to `on_state_change()`.
 **Parameters**
 
 - `pattern` — glob relative to `namespace`. `"*"` is everything the adapter owns, `"lamp.*"` one branch of it.
+- `user` — subscribe on behalf of this user and refuse what they may not read
+
+**Raises** `PermissionDenied` — when `user` may not receive these changes
 
 ##### subscribe_foreign_states
 
 ```python
-async subscribe_foreign_states(pattern: str) -> None
+async subscribe_foreign_states(pattern: str, user: str | None = None) -> None
 ```
 
 Subscribe to arbitrary states, delivered to `on_state_change()`.
@@ -402,11 +413,14 @@ database going away and coming back without the adapter noticing.
 **Parameters**
 
 - `pattern` — glob over absolute state ids
+- `user` — subscribe on behalf of this user and refuse what they may not read. A single id is checked against its own ACL; a wildcard against the user's own right to read and list states, since the ids it will match are not known yet.
+
+**Raises** `PermissionDenied` — when `user` may not receive these changes
 
 ##### subscribe_objects
 
 ```python
-async subscribe_objects(pattern: str = '*') -> None
+async subscribe_objects(pattern: str = '*', user: str | None = None) -> None
 ```
 
 Subscribe to changes of our own objects, delivered to `on_object_change()`.
@@ -414,11 +428,14 @@ Subscribe to changes of our own objects, delivered to `on_object_change()`.
 **Parameters**
 
 - `pattern` — glob relative to `namespace`
+- `user` — subscribe on behalf of this user and refuse what they may not read
+
+**Raises** `PermissionDenied` — when `user` may not receive these changes
 
 ##### subscribe_foreign_objects
 
 ```python
-async subscribe_foreign_objects(pattern: str) -> None
+async subscribe_foreign_objects(pattern: str, user: str | None = None) -> None
 ```
 
 Subscribe to changes of arbitrary objects.
@@ -432,6 +449,9 @@ object says nothing about its value changing.
 **Parameters**
 
 - `pattern` — glob over absolute object ids
+- `user` — subscribe on behalf of this user and refuse what they may not read
+
+**Raises** `PermissionDenied` — when `user` may not receive these changes
 
 ##### unsubscribe_states
 
@@ -502,7 +522,7 @@ subscription is refused.
 ##### subscribe_files
 
 ```python
-async subscribe_files(pattern: str = '*') -> None
+async subscribe_files(pattern: str = '*', user: str | None = None) -> None
 ```
 
 Watch files below our own namespace, delivered to `on_file_change()`.
@@ -510,11 +530,14 @@ Watch files below our own namespace, delivered to `on_file_change()`.
 **Parameters**
 
 - `pattern` — glob over the paths inside the adapter's own id
+- `user` — subscribe on behalf of this user and refuse what they may not read
+
+**Raises** `PermissionDenied` — when `user` may not receive these changes
 
 ##### subscribe_foreign_files
 
 ```python
-async subscribe_foreign_files(id: str, pattern: str = '*') -> None
+async subscribe_foreign_files(id: str, pattern: str = '*', user: str | None = None) -> None
 ```
 
 Watch files of `id`, delivered to `on_file_change()`.
@@ -536,6 +559,9 @@ it off is silent on both — a subscription that exists and never fires.
 
 - `id` — the object that owns the files
 - `pattern` — glob over the paths inside that id, e.g. `"main/*"`
+- `user` — subscribe on behalf of this user, whose groups must grant reading files
+
+**Raises** `PermissionDenied` — when `user` may not receive these changes
 
 ##### unsubscribe_files
 
@@ -604,7 +630,7 @@ way then arrives at a channel that is still subscribed rather than at nobody.
 ##### get_object
 
 ```python
-async get_object(id: str) -> dict[str, Any] | None
+async get_object(id: str, user: str | None = None) -> dict[str, Any] | None
 ```
 
 Read one of our own objects.
@@ -612,13 +638,16 @@ Read one of our own objects.
 **Parameters**
 
 - `id` — id relative to `namespace`
+- `user` — read on behalf of this user and refuse what they may not read
 
 **Returns** — the object, or `None` when it does not exist
+
+**Raises** `PermissionDenied` — when `user` may not read this object
 
 ##### get_foreign_object
 
 ```python
-async get_foreign_object(id: str) -> dict[str, Any] | None
+async get_foreign_object(id: str, user: str | None = None) -> dict[str, Any] | None
 ```
 
 Read an arbitrary object.
@@ -637,7 +666,7 @@ over exactly what the flag exists to withhold.
 ##### set_object
 
 ```python
-async set_object(id: str, obj: dict[str, Any]) -> None
+async set_object(id: str, obj: dict[str, Any], user: str | None = None) -> None
 ```
 
 Create or overwrite one of our own objects.
@@ -650,11 +679,14 @@ always what was meant.
 
 - `id` — id relative to `namespace`
 - `obj` — the object; `_id`, `from` and `ts` are filled in here
+- `user` — write on behalf of this user and refuse what they may not write
+
+**Raises** `PermissionDenied` — when `user` may not write this object
 
 ##### set_foreign_object
 
 ```python
-async set_foreign_object(id: str, obj: dict[str, Any]) -> None
+async set_foreign_object(id: str, obj: dict[str, Any], user: str | None = None) -> None
 ```
 
 Create or overwrite an object.
@@ -674,7 +706,7 @@ rights somebody set.
 ##### set_object_not_exists
 
 ```python
-async set_object_not_exists(id: str, obj: dict[str, Any]) -> bool
+async set_object_not_exists(id: str, obj: dict[str, Any], user: str | None = None) -> bool
 ```
 
 Create the object only if it does not exist yet.
@@ -695,7 +727,7 @@ time, and from the second start onwards it does nothing.
 ##### extend_object
 
 ```python
-async extend_object(id: str, patch: dict[str, Any]) -> None
+async extend_object(id: str, patch: dict[str, Any], user: str | None = None) -> None
 ```
 
 Merge a patch into an existing object.
@@ -715,7 +747,7 @@ whole rather than merging inside it.
 ##### delete_object
 
 ```python
-async delete_object(id: str) -> None
+async delete_object(id: str, user: str | None = None) -> None
 ```
 
 Remove one of our own objects.
@@ -726,11 +758,14 @@ databases, and `delete_state()` takes care of the other one.
 **Parameters**
 
 - `id` — id relative to `namespace`
+- `user` — delete on behalf of this user and refuse what they may not delete
+
+**Raises** `PermissionDenied` — when `user` may not delete this object
 
 ##### delete_foreign_object
 
 ```python
-async delete_foreign_object(id: str) -> None
+async delete_foreign_object(id: str, user: str | None = None) -> None
 ```
 
 Remove an arbitrary object, keeping the type index in step.
@@ -746,7 +781,7 @@ as well.
 ##### delete_state
 
 ```python
-async delete_state(id: str) -> None
+async delete_state(id: str, user: str | None = None) -> None
 ```
 
 Remove one of our own states, meaning its value.
@@ -756,11 +791,14 @@ Subscribers see this as a change to `None`.
 **Parameters**
 
 - `id` — id relative to `namespace`
+- `user` — delete on behalf of this user and refuse what they may not delete
+
+**Raises** `PermissionDenied` — when `user` may not delete this state
 
 ##### delete_foreign_state
 
 ```python
-async delete_foreign_state(id: str) -> None
+async delete_foreign_state(id: str, user: str | None = None) -> None
 ```
 
 Remove an arbitrary state.
@@ -768,11 +806,14 @@ Remove an arbitrary state.
 **Parameters**
 
 - `id` — absolute id
+- `user` — delete on behalf of this user and refuse what they may not delete
+
+**Raises** `PermissionDenied` — when `user` may not delete this state
 
 ##### get_object_view
 
 ```python
-async get_object_view(design: str, view: str, startkey: str = '', endkey: str = '香') -> list[dict[str, Any]]
+async get_object_view(design: str, view: str, startkey: str = '', endkey: str = '香', user: str | None = None) -> list[dict[str, Any]]
 ```
 
 List objects of one type within an id range.
@@ -800,7 +841,7 @@ default is a high code point chosen to sort after any real id.
 ##### get_adapter_objects
 
 ```python
-async get_adapter_objects() -> dict[str, dict[str, Any]]
+async get_adapter_objects(user: str | None = None) -> dict[str, dict[str, Any]]
 ```
 
 Read every object in our own namespace, keyed by id.
@@ -813,7 +854,7 @@ already knows, and which have since disappeared from the hardware and want clean
 ##### get_object_list
 
 ```python
-async get_object_list() -> dict[str, dict[str, Any]]
+async get_object_list(user: str | None = None) -> dict[str, dict[str, Any]]
 ```
 
 Read every object in the system, keyed by id — the counterpart of `getObjectList`.
@@ -831,7 +872,7 @@ read must not be the loophole around `protectedNative`.
 ##### write_file
 
 ```python
-async write_file(id: str, name: str, data: bytes | str, mime_type: str | None = None) -> None
+async write_file(id: str, name: str, data: bytes | str, mime_type: str | None = None, user: str | None = None) -> None
 ```
 
 Store a file in the object database.
@@ -855,7 +896,7 @@ that is rewritten is the same file, not a new one.
 ##### read_file
 
 ```python
-async read_file(id: str, name: str) -> bytes | None
+async read_file(id: str, name: str, user: str | None = None) -> bytes | None
 ```
 
 Read a file's content.
@@ -874,7 +915,7 @@ this layer does not, and guessing would corrupt one of the two. Text comes back 
 ##### read_file_meta
 
 ```python
-async read_file_meta(id: str, name: str) -> FileMeta | None
+async read_file_meta(id: str, name: str, user: str | None = None) -> FileMeta | None
 ```
 
 Read what is recorded about a file, without its content.
@@ -892,7 +933,7 @@ the right way to answer "has this changed" or "how big is it" for a large file.
 ##### unlink
 
 ```python
-async unlink(id: str, name: str) -> None
+async unlink(id: str, name: str, user: str | None = None) -> None
 ```
 
 Delete a file, both its content and its metadata.
@@ -908,7 +949,7 @@ not an error.
 ##### read_dir
 
 ```python
-async read_dir(id: str, path: str = '') -> list[dict[str, Any]]
+async read_dir(id: str, path: str = '', user: str | None = None) -> list[dict[str, Any]]
 ```
 
 List one level of the file store.
@@ -936,7 +977,7 @@ told apart from files here.
 ##### send_to
 
 ```python
-async send_to(target: str, command: str, message: Any = None) -> None
+async send_to(target: str, command: str, message: Any = None, user: str | None = None) -> None
 ```
 
 Send a message to another instance.
@@ -950,6 +991,9 @@ message to an instance that is not running is simply gone, exactly as in JavaScr
 - `target` — the receiving instance as `<name>.<instance>`, e.g. `telegram.0`. Note that this is *not* prefixed with `system.adapter.`; that is added here.
 - `command` — what the receiver switches on in its `on_message`
 - `message` — the payload, anything JSON can carry
+- `user` — send on behalf of this user, whose groups must grant `other.sendto`. That is the right ioBroker's own `commandsPermissions` table assigns to `sendTo`; unlike here, `adapter-core` leaves testing it to whoever built the request, so this is stricter than JavaScript on purpose.
+
+**Raises** `PermissionDenied` — when `user` may not send messages
 
 ##### reply
 

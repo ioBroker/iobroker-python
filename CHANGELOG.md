@@ -2,8 +2,20 @@
 
 Notable changes to the ioBroker Python SDK. The version lives in `src/iobroker/__init__.py`.
 
-## 0.9.0 - unreleased
+## 0.9.0 - 2026-09-17
 
+- Check user permissions. Every command that reads or writes takes an optional `user`, and with one
+  named the SDK resolves that user's groups and checks the operation against the object's, state's
+  or file's ACL before touching anything -- the obligation `doc/PYTHON.md` describes for an SDK that
+  talks to the databases directly. Without a `user` nothing changes: the adapter acts as itself and
+  is unrestricted, exactly as a Node.js adapter is. The rules mirror `adapter-core` and the JS
+  objects client, quirks included, so that the same request is answered the same way in both
+  languages. A refused operation raises `PermissionDenied`.
+- Three places where this SDK is deliberately stricter than the JS stack, because each of them is
+  an open gap there rather than a decision: a subscription is refused when the user may not read
+  what it would deliver (`SubscriptionManager` carries a `// Todo check rights for options` where
+  that check belongs), `send_to` tests the `other.sendto` right that `commandsPermissions` assigns
+  to it, and a directory listing leaves out the files the user may not read instead of naming them.
 - Reach a database behind Redis Sentinel: the controller hands over the sentinel list instead of an
   address, and the SDK asks the sentinels for the master, so a failover is survived.
 - Report a background task that ends unexpectedly. The heartbeat and both subscription pumps log
