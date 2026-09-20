@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
 __all__ = ["decrypt", "AES_PREFIX"]
 
 #: Marker that identifies an AES encrypted value.
@@ -42,21 +44,7 @@ def decrypt(secret: str, value: str) -> str:
 
 
 def _decrypt_aes(secret: str, value: str) -> str:
-    """Decrypt the AES-192-CBC form.
-
-    ``cryptography`` is an optional dependency, and deliberately so: it is a compiled package,
-    which on a Raspberry Pi is the difference between a fast install and a long build. Adapters
-    without encrypted settings should not pay for it, so the requirement is only raised at the
-    moment a value actually needs it -- with a message naming the fix.
-    """
-    try:
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    except ImportError as exc:  # pragma: no cover - depends on the installation
-        raise RuntimeError(
-            "This value is AES encrypted, which needs the 'cryptography' package. "
-            'Add iobroker[crypto] to the adapter dependencies.'
-        ) from exc
-
+    """Decrypt the AES-192-CBC form."""
     # "$/aes-192-cbc:<iv>:<ciphertext>" -- split from the left, the payload may not contain colons
     # but the prefix itself does.
     parts = value.split(":", 2)

@@ -2,6 +2,20 @@
 
 Notable changes to the ioBroker Python SDK. The version lives in `src/iobroker/__init__.py`.
 
+## 0.11.0 - 2026-09-20
+
+- `cryptography` is a dependency of the SDK itself; the optional `crypto` extra is gone. Decryption
+  is not something an adapter opts into: ioBroker stores every password field encrypted, so an
+  adapter that could not decrypt its own configuration started up with `$/aes-192-cbc:...` where its
+  password should be and failed later at the device, far from the cause. A documented extra did not
+  prevent that -- it only moved the mistake to whoever wrote the adapter. The extra existed because
+  the package is compiled, which used to matter on small boards; wheels now cover every platform
+  ioBroker runs on, armv7l included. `psutil` stays optional for the opposite reason: it is only the
+  last fallback behind native readers for Linux, Windows and macOS, so nothing breaks without it.
+- `common.encryptedNative` is decrypted one attribute at a time. A single unreadable value -- written
+  under a different secret, or corrupted -- used to leave every other password encrypted as well;
+  now it costs only itself and is named in the log, the way js-controller reports it.
+
 ## 0.10.0 - 2026-09-17
 
 - Check user permissions. Every command that reads or writes takes an optional `user`, and with one

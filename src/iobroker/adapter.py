@@ -480,12 +480,15 @@ class Adapter:
 
         if encrypted:
             secret = await self.get_system_secret()
-            try:
-                self.config = decrypt_native(secret, self.config, encrypted)
-            except Exception as exc:  # noqa: BLE001
-                # Carrying on with encrypted values would fail later at the device, far from the
-                # cause, so say it here.
-                self.log.error(f"Cannot decrypt the configuration: {exc}")
+            for key in encrypted:
+                # One attribute at a time, the way js-controller does it: a value that cannot be
+                # read -- corrupted, or written under a different secret -- must not leave every
+                # other password encrypted as well. Carrying on with an encrypted value would fail
+                # later at the device, far from the cause, so each one says so here.
+                try:
+                    self.config = decrypt_native(secret, self.config, [key])
+                except Exception as exc:  # noqa: BLE001
+                    self.log.error(f"Cannot decrypt the configuration attribute {key}: {exc}")
 
     async def _load_log_targets(self) -> None:
         """Find the instances that already want the log, before anything is written.

@@ -12,7 +12,7 @@ import asyncio
 import json
 import os
 
-from iobroker.crypto import decrypt
+from iobroker.crypto import AES_PREFIX, decrypt
 from iobroker.types import now_ms
 from support import (
     only_real_redis,
@@ -529,6 +529,47 @@ class TestEncryptedConfiguration:
         # Not declared in encryptedNative: stays as stored, decrypted only on demand.
         assert a.config["token"] == token_cipher
         assert await a.get_encrypted_config("token") == "tok-123"
+
+    #: Fixtures from @iobroker/js-controller-common-db tools.encrypt(): "hunter2" under AES_SECRET.
+    AES_SECRET = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718"
+    AES_HUNTER2 = "$/aes-192-cbc:2ce1d9ebc7492b1fd761e6f7b3d4f22e:62cfc641dea5d70fe979ed032e3e8ed7"
+
+    async def test_one_unreadable_entry_leaves_the_others_readable(
+        self, run_adapter, raw_objects
+    ) -> None:
+        """A corrupt value must cost only itself.
+
+        Decrypting the whole list in one call meant that one entry written under a different
+        secret, or truncated by hand, left every other password encrypted too -- and the adapter
+        then went to the device with `$/aes-192-cbc:...` as its password.
+        """
+        broken = f"{AES_PREFIX}zz:zz"
+        await write_object(
+            raw_objects,
+            "system.config",
+            {
+                "_id": "system.config",
+                "type": "config",
+                "common": {},
+                "native": {"secret": self.AES_SECRET},
+            },
+        )
+        await write_object(
+            raw_objects,
+            "system.adapter.pytestcrypt2.0",
+            {
+                "_id": "system.adapter.pytestcrypt2.0",
+                "type": "instance",
+                "common": {"encryptedNative": ["broken", "password"]},
+                "native": {"broken": broken, "password": self.AES_HUNTER2},
+            },
+        )
+
+        a, _task = await run_adapter("pytestcrypt2")
+
+        # Listed first on purpose: the broken one is decrypted before the good one.
+        assert a.config["password"] == "hunter2", "a broken neighbour kept this one encrypted"
+        assert a.config["broken"] == broken, "an unreadable value stays as stored"
 
 
 COLLECTOR = "system.adapter.pytestcollector.0"

@@ -18,14 +18,18 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Home Automation",
 ]
-dependencies = ["redis>=5.0"]
+# `cryptography` is not optional, because decryption is not optional: ioBroker stores every password
+# field encrypted, and an adapter that cannot read its own configuration runs on unusable values.
+# Node has this built in; in Python it costs a dependency. It used to be an extra, which only meant
+# that an adapter forgetting to name it started up with its passwords still encrypted and failed
+# later at the device, far from the cause. Wheels exist for every platform ioBroker runs on --
+# x86-64, aarch64, armv7l, musl, macOS and Windows -- so it is no longer the burden it once was.
+dependencies = ["redis>=5.0", "cryptography>=42"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6", "cryptography>=42"]
-# Only needed by adapters whose settings contain encrypted fields. Kept optional
-# because it is a compiled package, which on a Raspberry Pi is the difference between
-# a fast install and a long build.
-crypto = ["cryptography>=42"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6"]
+# psutil stays optional for the opposite reason: it is only ever the last fallback for the resident
+# size, behind native readers for Linux, Windows and macOS, so nothing breaks without it.
 metrics = ["psutil>=5.9"]
 
 [project.urls]

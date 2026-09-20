@@ -159,15 +159,10 @@ Both storage formats are supported — AES-192-CBC as produced by current instal
 older XOR form still found in installations set up years ago. Which one applies is decided exactly
 the way js-controller decides it.
 
-AES needs the `cryptography` package, which is an optional dependency:
-
-```toml
-dependencies = ["iobroker[crypto]>=0.2.0"]
-```
-
-It is optional because it is compiled, and on a Raspberry Pi that is the difference between a fast
-install and a long build — an adapter without encrypted settings should not pay for it. If a value
-turns out to need it and it is missing, the error says so.
+Nothing has to be declared for this. `cryptography` is a dependency of the SDK itself, the way
+`crypto` is built into Node. It used to be an optional extra, which in practice only meant that an
+adapter forgetting to name it started up with its passwords still encrypted and failed later at the
+device, far from the cause.
 
 ## Objects
 

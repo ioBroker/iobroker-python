@@ -57,7 +57,6 @@ class TestAes:
 
     @pytest.mark.parametrize("plain,cipher", CASES)
     def test_matches_iobroker(self, plain: str, cipher: str) -> None:
-        pytest.importorskip("cryptography")
         # Non-ASCII and the empty string are in here because both exercise the padding: the empty
         # string is a full block of padding, and multi-byte characters make the byte length differ
         # from the character length.
