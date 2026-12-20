@@ -2,6 +2,19 @@
 
 Notable changes to the ioBroker Python SDK. The version lives in `src/iobroker/__init__.py`.
 
+## 0.12.0 - 2026-12-20
+
+- Create the objects of `instanceObjects` on every start, as adapter-core does. js-controller
+  creates them only when an instance is added; an update copies the new list into the instance
+  object and creates nothing. So an object that a new version of an adapter declares never appeared
+  in an instance created before that version. The case that showed it: ioBroker.python 0.0.10
+  declares the channel `info`, and an instance updated from 0.0.9 still had `info.connection`
+  without its parent.
+- The merge is the one adapter-core makes: an existing object keeps its name and its `native`, every
+  other attribute comes from io-package.json, and a new state gets `common.def` as its value. An
+  object the merge would not change is not written again, so a start does not report object changes
+  that did not happen. An invalid entry is named in the log and costs only itself.
+
 ## 0.11.0 - 2026-09-20
 
 - `cryptography` is a dependency of the SDK itself; the optional `crypto` extra is gone. Decryption

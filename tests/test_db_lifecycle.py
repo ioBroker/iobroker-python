@@ -58,6 +58,157 @@ class TestStartup:
         assert a._loglevel == "debug"
 
 
+async def _read_object(client, id: str) -> dict | None:
+    raw = await client.get(f"cfg.o.{id}")
+    return json.loads(raw) if raw else None
+
+
+async def _write_instance(client, name: str, instance_objects: list) -> None:
+    await write_object(
+        client,
+        f"system.adapter.{name}.0",
+        {
+            "_id": f"system.adapter.{name}.0",
+            "type": "instance",
+            "common": {},
+            "native": {},
+            "instanceObjects": instance_objects,
+        },
+    )
+
+
+class TestInstanceObjects:
+    """The objects of ``instanceObjects``, created on every start as adapter-core does.
+
+    js-controller creates them only when an instance is added; an update creates nothing. These
+    tests are what an instance older than the adapter version it runs relies on.
+    """
+
+    async def test_missing_objects_are_created(self, run_adapter, raw, raw_objects) -> None:
+        await _write_instance(
+            raw_objects,
+            "pytestio",
+            [
+                {"_id": "info", "type": "channel", "common": {"name": "Information"}, "native": {}},
+                {
+                    "_id": "info.connection",
+                    "type": "state",
+                    "common": {"name": "Connected", "type": "boolean", "role": "indicator.connected"},
+                    "native": {},
+                },
+                {
+                    "_id": "level",
+                    "type": "state",
+                    "common": {
+                        "name": {"en": "Level of %INSTANCE%", "de": "Stufe von %INSTANCE%"},
+                        "desc": "Instance %INSTANCE%",
+                        "type": "number",
+                        "role": "level",
+                        "def": 5,
+                    },
+                    "native": {},
+                },
+            ],
+        )
+
+        a, _task = await run_adapter("pytestio")
+
+        channel = await _read_object(raw_objects, "pytestio.0.info")
+        assert channel["type"] == "channel"
+        assert channel["common"] == {"name": "Information"}
+        assert channel["from"] == a.instance_id
+
+        assert (await _read_object(raw_objects, "pytestio.0.info.connection"))["type"] == "state"
+
+        level = await _read_object(raw_objects, "pytestio.0.level")
+        assert level["common"]["name"] == {"en": "Level of 0", "de": "Stufe von 0"}
+        assert level["common"]["desc"] == "Instance 0"
+
+        state = await read_state(raw, "pytestio.0.level")
+        assert state["val"] == 5 and state["ack"] is True
+
+    async def test_an_existing_object_keeps_name_and_native(self, run_adapter, raw, raw_objects) -> None:
+        await write_object(
+            raw_objects,
+            "pytestio.0.level",
+            {
+                "_id": "pytestio.0.level",
+                "type": "state",
+                "common": {
+                    "name": "Renamed in admin",
+                    "type": "number",
+                    "role": "level",
+                    "unit": "%",
+                    "custom": {"history.0": {"enabled": True}},
+                },
+                "native": {"register": 12},
+                "from": "system.host.test",
+                "ts": 1,
+            },
+        )
+        await write_state(raw, "pytestio.0.level", wire_state(7, ack=True))
+        await _write_instance(
+            raw_objects,
+            "pytestio",
+            [
+                {
+                    "_id": "level",
+                    "type": "state",
+                    "common": {"name": "Level", "type": "number", "role": "level", "unit": "W", "def": 5},
+                    "native": {"register": 1},
+                },
+            ],
+        )
+
+        await run_adapter("pytestio")
+
+        level = await _read_object(raw_objects, "pytestio.0.level")
+        assert level["common"]["name"] == "Renamed in admin"
+        assert level["common"]["unit"] == "W"
+        assert level["common"]["def"] == 5
+        assert level["common"]["custom"] == {"history.0": {"enabled": True}}
+        assert level["native"] == {"register": 12}
+
+        # The default is for an object that is new; a value that is there stays.
+        assert (await read_state(raw, "pytestio.0.level"))["val"] == 7
+
+    async def test_an_unchanged_object_is_not_written_again(self, run_adapter, raw_objects) -> None:
+        stored = {
+            "_id": "pytestio.0.info",
+            "type": "channel",
+            "common": {"name": "Information"},
+            "native": {},
+            "from": "system.host.test",
+            "ts": 1,
+        }
+        await write_object(raw_objects, "pytestio.0.info", stored)
+        await _write_instance(
+            raw_objects,
+            "pytestio",
+            [{"_id": "info", "type": "channel", "common": {"name": "Information"}, "native": {}}],
+        )
+
+        await run_adapter("pytestio")
+
+        assert await _read_object(raw_objects, "pytestio.0.info") == stored
+
+    async def test_an_invalid_entry_costs_only_itself(self, run_adapter, raw_objects) -> None:
+        await _write_instance(
+            raw_objects,
+            "pytestio",
+            [
+                "not an object",
+                {"_id": "", "type": "state", "common": {"name": "namespace as a state"}},
+                {"_id": "info", "type": "channel", "common": {"name": "Information"}, "native": {}},
+            ],
+        )
+
+        await run_adapter("pytestio")
+
+        assert (await _read_object(raw_objects, "pytestio.0.info"))["type"] == "channel"
+        assert await _read_object(raw_objects, "pytestio.0") is None
+
+
 class TestStateSubscriptions:
     async def test_own_pattern_delivers_changes(self, run_adapter, raw) -> None:
         a, _task = await run_adapter()

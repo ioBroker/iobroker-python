@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import copy
 import json
 import logging
 import math
@@ -398,9 +399,10 @@ class Adapter:
 
         The order is not arbitrary, and it is the one adapter-core follows: connect and verify the
         protocol, read the configuration (which needs that connection), install the signal
-        handlers, register the internal subscriptions, start the pumps, report ``alive``, and only
-        then hand over to :meth:`on_ready`. Reporting alive any earlier would announce an adapter
-        that cannot yet be stopped, since ``sigKill`` arrives through one of those pumps.
+        handlers, register the internal subscriptions, start the pumps, create the objects of
+        ``instanceObjects``, report ``alive``, and only then hand over to :meth:`on_ready`.
+        Reporting alive any earlier would announce an adapter that cannot yet be stopped, since
+        ``sigKill`` arrives through one of those pumps.
         """
         states_cfg = load_db_config("states")
         objects_cfg = load_db_config("objects")
@@ -441,6 +443,9 @@ class Adapter:
 
         self._osub = await self._open_subscription(self._objects, self._object_patterns)
         self._opump = self._supervised_task(self._run_pump("objects"), "The objects pump")
+
+        # Before the first state is written: info.connection is one of these objects.
+        await self._create_instance_objects()
 
         await self.set_state("info.connection", False, ack=True)
         # Never true for a Python adapter: compact mode loads an adapter into the controller's own
@@ -489,6 +494,89 @@ class Adapter:
                     self.config = decrypt_native(secret, self.config, [key])
                 except Exception as exc:  # noqa: BLE001
                     self.log.error(f"Cannot decrypt the configuration attribute {key}: {exc}")
+
+    async def _create_instance_objects(self) -> None:
+        """Create the objects that io-package.json declares in ``instanceObjects``.
+
+        adapter-core does this on every start (``_createInstancesObjects``), and this SDK has to do
+        it as well, because js-controller creates them only once, when the instance is added. An
+        update copies the new list into the instance object and creates nothing, so an object that
+        a new version declares would never appear in an instance that is older than that version.
+
+        One entry that cannot be written costs only itself and is named in the log; the adapter
+        starts anyway, as in JavaScript.
+        """
+        instance_obj = await self.get_foreign_object(self.instance_id)
+        declared = (instance_obj or {}).get("instanceObjects")
+
+        if not isinstance(declared, list):
+            return
+
+        for entry in declared:
+            try:
+                await self._create_instance_object(entry)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warn(f"Cannot create the instance object {json.dumps(entry)}: {exc}")
+
+    async def _create_instance_object(self, entry: Any) -> None:
+        """Merge one entry of ``instanceObjects`` into the object that is stored.
+
+        The merge is the one adapter-core makes: a name that the object already has and the whole
+        ``native`` of an existing object are kept, so what a user renamed or configured survives a
+        restart; every other attribute comes from io-package.json, dictionaries merged key by key
+        at any depth. A state whose object did not exist yet gets ``common.def`` as its value.
+
+        An object that the merge would not change is not written again. adapter-core rewrites it
+        on every start; skipping that saves every subscriber an object change that is none.
+
+        :param entry: the entry as io-package.json declares it, with an id relative to the
+            namespace, or ``""`` for the namespace object itself
+        """
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("_id"), str)
+            or not isinstance(entry.get("type"), str)
+            or (entry["_id"] == "" and entry["type"] not in ("meta", "device"))
+        ):
+            self.log.error(f"{self.namespace} invalid instance object: {json.dumps(entry)}")
+            return
+
+        obj = copy.deepcopy(entry)
+        rel = obj["_id"]
+
+        if rel == self.namespace or rel.startswith(f"{self.namespace}."):
+            id = rel
+        else:
+            id = f"{self.namespace}.{rel}" if rel else self.namespace
+
+        obj["_id"] = id
+        common = obj.get("common")
+
+        if isinstance(common, dict):
+            for key in ("name", "desc"):
+                if key in common:
+                    common[key] = _with_instance(common[key], self.instance)
+
+        raw = await self._objects.get(f"{OBJECTS_PREFIX}{id}")
+        existing = json.loads(raw) if raw else None
+
+        if existing is None:
+            merged = obj
+        else:
+            old_common = existing.get("common")
+            if isinstance(common, dict) and isinstance(old_common, dict) and "name" in old_common:
+                common.pop("name", None)
+            if "native" in existing:
+                obj.pop("native", None)
+            merged = _merge_deep(existing, obj)
+            if _without_stamps(merged) == _without_stamps(existing):
+                return
+
+        await self.set_foreign_object(id, merged)
+
+        is_new_state = existing is None and obj["type"] == "state"
+        if is_new_state and isinstance(common, dict) and "def" in common:
+            await self.set_foreign_state(id, common["def"], ack=True)
 
     async def _load_log_targets(self) -> None:
         """Find the instances that already want the log, before anything is written.
@@ -2389,6 +2477,49 @@ def _same_value(previous: Any, current: Any) -> bool:
     if isinstance(previous, bool) != isinstance(current, bool):
         return False
     return previous == current
+
+
+def _with_instance(text: Any, instance: int) -> Any:
+    """Put the instance number in for ``%INSTANCE%``, in a plain text or in every language.
+
+    io-package.json writes names such as ``"Instance %INSTANCE% connected"``; js-controller and
+    adapter-core replace the placeholder when they create the object, and so does this SDK.
+    """
+    if isinstance(text, str):
+        return text.replace("%INSTANCE%", str(instance))
+    if isinstance(text, dict):
+        return {
+            lang: value.replace("%INSTANCE%", str(instance)) if isinstance(value, str) else value
+            for lang, value in text.items()
+        }
+    return text
+
+
+def _merge_deep(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """``patch`` merged into a copy of ``base``, dictionaries key by key at every depth.
+
+    What ``extend(true, ...)`` does for ``extendForeignObject`` in JavaScript, with one
+    difference: a list is replaced whole rather than merged item by item, which would keep the
+    tail of a longer old list.
+    """
+    merged = dict(base)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_deep(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _without_stamps(obj: dict[str, Any]) -> str:
+    """An object as text without the fields every write changes, to tell whether it changed.
+
+    Compared as JSON rather than with ``==``, which takes ``True`` and ``1`` for the same value.
+    """
+    return json.dumps(
+        {key: value for key, value in obj.items() if key not in ("from", "ts", "user")},
+        sort_keys=True,
+    )
 
 
 def _cli() -> argparse.Namespace:
